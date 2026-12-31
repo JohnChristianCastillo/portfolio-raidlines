@@ -30,6 +30,10 @@ on:
         description: "Rebuild boards that already exist"
         type: boolean
         default: true
+      zone:
+        description: "Zone ID of the raid to fetch, or blank for the newest open one"
+        required: false
+        default: ""
 
 concurrency:
   # One refresh at a time. Two would race on the data branch and on main, and the
@@ -77,8 +81,15 @@ jobs:
       - name: Fetch the existing snapshot
         # Start from what is already published so an interrupted run resumes rather
         # than starting over. Without --force the snapshot skips these entirely.
+        #
+        # Only a branch that does not exist (ls-remote returns 2) is a reason to start
+        # fresh. The publish step replaces the whole branch, so starting fresh after a
+        # network error would delete the boards of every older raid.
         run: |
-          if git fetch --depth 1 origin data 2>/dev/null; then
+          code=0
+          git ls-remote --exit-code --heads origin data >/dev/null || code=$?
+          if [ "$code" -ne 2 ]; then
+            git fetch --depth 1 origin data
             mkdir -p frontend/public
             rm -rf frontend/public/data
             # git archive, not git checkout. `git checkout FETCH_HEAD -- data` writes
@@ -110,6 +121,7 @@ jobs:
         run: |
           ARGS=""
           if [ "${{ github.event.inputs.force }}" != "false" ]; then ARGS="$ARGS --force"; fi
+          if [ -n "${{ github.event.inputs.zone }}" ]; then ARGS="$ARGS --zone ${{ github.event.inputs.zone }}"; fi
           # One deadline for the whole step, shared by every per-spec invocation.
           END=$(( $(date +%s) + SNAPSHOT_MINUTES * 60 ))
           left() { echo $(( (END - $(date +%s)) / 60 )); }

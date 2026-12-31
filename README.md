@@ -15,7 +15,7 @@ list per spec rather than everything, self-hosted, no accounts.
 
 ## Status
 
-MVP. Subtlety Rogue, one tier at a time, absolute-time reminder export.
+MVP. Subtlety Rogue, the newest open raid refreshed daily with earlier ones kept, absolute-time reminder export.
 
 | Working | Not yet |
 |---|---|

@@ -1,6 +1,7 @@
 """Precompute every board as static JSON, for a site that calls no API at all.
 
-    python tools/snapshot.py                      # current tier, heroic + mythic
+    python tools/snapshot.py                      # newest open raid, heroic + mythic
+    python tools/snapshot.py --zone 53            # that raid instead
     python tools/snapshot.py --difficulties 5     # mythic only
     python tools/snapshot.py --spec rogue-subtlety
     python tools/snapshot.py --force              # rebuild boards already written
@@ -10,7 +11,17 @@ Writes one file per board plus a manifest:
     <out>/manifest.json
     <out>/<spec>/<encounter>-<difficulty>.json
 
-Three properties matter here, and each earns its complexity.
+Which raid. Warcraft Logs lists a raid months before it opens, so the newest one in
+its list may have no parses at all. A run refreshes the newest raid that is open,
+which means that enough of its bosses have ranked parses. No dates and no names: the
+next raid takes over by itself.
+
+Older raids are kept. A run never deletes their boards, and the manifest lists every
+raid with at least one filled board, newest first. A new season therefore joins the
+last one in the menu rather than replacing it. A run with nothing to show stops with
+an error and leaves the old manifest alone.
+
+The properties below matter too, and each earns its complexity.
 
 Paced. The Warcraft Logs budget is 3600 points an hour, and a cold board costs
 roughly a hundred. Rather than model that, the real budget is read from the API
@@ -63,6 +74,13 @@ DEFAULT_OUT = Path(__file__).resolve().parent.parent.parent / "frontend" / "publ
 # Stop and wait below this many points. A cold board costs about a hundred, so this
 # leaves room for one to finish rather than dying halfway through.
 LOW_WATER = 250
+
+# A raid counts as open once this many of its bosses have ranked parses.
+OPEN_BOSSES = 3
+OPEN_DIFFICULTY = 4  # Heroic
+
+# Common damage specs to ask for. One of them having a parse is enough.
+OPEN_SPECS = ("mage-frost", "hunter-beastmastery", "paladin-retribution")
 
 
 class OutOfTime(Exception):
@@ -124,17 +142,101 @@ async def board(
     return data
 
 
+async def has_parses(encounter: dict) -> bool:
+    for key in OPEN_SPECS:
+        if await timeline.references(encounter["id"], OPEN_DIFFICULTY, key):
+            return True
+    return False
+
+
+async def newest_open_zone(zones: list[dict]) -> dict:
+    """The newest raid people have ranked parses in. Expects zones newest first.
+
+    A failed request is deliberately not caught. Counting it as "no parses" would let
+    one hiccup at Warcraft Logs move the site back to an older raid.
+    """
+    for zone in zones:
+        found = 0
+        for encounter in zone["encounters"]:
+            if await has_parses(encounter):
+                found += 1
+                if found == OPEN_BOSSES:
+                    print(f"chose {zone['name']} (zone {zone['id']})")
+                    return zone
+        print(
+            f"skipped {zone['name']} (zone {zone['id']}): {found} bosses with ranked "
+            f"parses, needs {OPEN_BOSSES}"
+        )
+    raise SystemExit("no open raid: none of the listed ones has enough ranked parses")
+
+
+def published_zones(out: Path) -> list[dict]:
+    """The raids in the manifest already on disk, or none on a first run."""
+    path = out / "manifest.json"
+    if not path.is_file():
+        return []
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    # Manifests used to describe a single raid, without a list.
+    return manifest.get("zones") or [manifest["zone"]]
+
+
+def has_filled_board(out: Path, zone: dict) -> bool:
+    for encounter in zone["encounters"]:
+        for key in SPECS:
+            for path in (out / key).glob(f"{encounter['id']}-*.json"):
+                try:
+                    if json.loads(path.read_text(encoding="utf-8")).get("players"):
+                        return True
+                except (OSError, json.JSONDecodeError):
+                    continue
+    return False
+
+
+def offered_zones(out: Path, listed: list[dict], published: list[dict]) -> list[dict]:
+    """Every raid with something to show, newest first.
+
+    `listed` covers the current expansion only, so the published raids are added to
+    it. Without them the last season would vanish the day a new expansion starts.
+    """
+    merged = {zone["id"]: zone for zone in [*published, *listed]}
+    offered = [
+        {
+            "id": zone["id"],
+            "name": zone["name"],
+            "expansion": zone["expansion"],
+            "expansionId": zone.get("expansionId", 0),
+            "frozen": zone.get("frozen", False),
+            "encounters": zone["encounters"],
+        }
+        for zone in merged.values()
+        if has_filled_board(out, zone)
+    ]
+    offered.sort(key=lambda z: (z["expansionId"], z["id"]), reverse=True)
+    return offered
+
+
 async def run(args) -> None:
     out = Path(args.out)
+    started = time.time()
+    deadline = None if args.stop_after is None else started + args.stop_after * 60
+    budget = Budget(deadline=deadline)
+
+    # Read first, so a damaged manifest stops the run before it spends anything.
+    published = published_zones(out)
     zones = await catalog.zones()
     if not zones:
         raise SystemExit("no raid zones returned")
 
-    zone = zones[0] if args.zone is None else next(
-        (z for z in zones if z["id"] == args.zone), None
-    )
-    if zone is None:
-        raise SystemExit(f"zone {args.zone} not found")
+    if args.zone is None:
+        try:
+            await budget.wait_if_low()
+        except OutOfTime:
+            pass  # too late to wait for points, but the answers may be cached
+        zone = await newest_open_zone(zones)
+    else:
+        zone = next((z for z in zones if z["id"] == args.zone), None)
+        if zone is None:
+            raise SystemExit(f"zone {args.zone} not found")
 
     spec_keys = [args.spec] if args.spec else list(SPECS)
     for key in spec_keys:
@@ -153,9 +255,6 @@ async def run(args) -> None:
         f"= {len(jobs)} boards\n"
     )
 
-    started = time.time()
-    deadline = None if args.stop_after is None else started + args.stop_after * 60
-    budget = Budget(deadline=deadline)
     written = skipped = failed = 0
 
     for index, (encounter, difficulty, key) in enumerate(jobs, start=1):
@@ -222,14 +321,14 @@ async def run(args) -> None:
     covered_specs = [k for k in SPECS if k in present]
     covered_difficulties = sorted({d for diffs in present.values() for d in diffs})
 
+    offered = offered_zones(out, zones, published)
+    if not offered:
+        raise SystemExit("no raid has a filled board, leaving the manifest as it was")
+
     manifest = {
         "generatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "zone": {
-            "id": zone["id"],
-            "name": zone["name"],
-            "expansion": zone["expansion"],
-            "encounters": zone["encounters"],
-        },
+        "zone": offered[0],
+        "zones": offered,
         "difficulties": [
             d for d in catalog.DIFFICULTIES if d["id"] in covered_difficulties
         ],
@@ -256,7 +355,7 @@ async def run(args) -> None:
     )
     print(
         f"\nmanifest covers {len(covered_specs)} specs, difficulties "
-        f"{covered_difficulties}"
+        f"{covered_difficulties}, raids: {', '.join(z['name'] for z in offered)}"
     )
 
     total = sum(p.stat().st_size for p in out.rglob("*.json"))
@@ -348,7 +447,7 @@ def write_descriptions(out: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", default=str(DEFAULT_OUT))
-    parser.add_argument("--zone", type=int, help="zone ID; default is the current tier")
+    parser.add_argument("--zone", type=int, help="zone ID; default is the newest open raid")
     parser.add_argument("--spec", help="one spec key; default is all of them")
     parser.add_argument(
         "--difficulties",

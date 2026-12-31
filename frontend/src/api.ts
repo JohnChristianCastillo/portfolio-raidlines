@@ -173,7 +173,10 @@ async function json<T>(url: string): Promise<T> {
 /** The snapshot manifest, when one was shipped with the build. */
 interface Manifest {
   generatedAt: string;
+  /** The newest raid on offer, which is the first of `zones`. */
   zone: Zone;
+  /** Every raid with boards, newest first. Absent in older snapshots. */
+  zones?: Zone[];
   difficulties: Difficulty[];
   specs: (Omit<Spec, "groups"> & { groups: Omit<SpellGroup, "spells">[] })[];
   topN: number;
@@ -213,8 +216,8 @@ export async function fetchMeta(): Promise<Meta> {
 
 export async function fetchZones(): Promise<Zone[]> {
   const snapshot = await loadManifest();
-  // A snapshot covers exactly one tier, which is the tier it was taken of.
-  return snapshot ? [snapshot.zone] : json<Zone[]>("/api/zones");
+  if (!snapshot) return json<Zone[]>("/api/zones");
+  return snapshot.zones ?? [snapshot.zone];
 }
 
 export async function fetchTimelines(
